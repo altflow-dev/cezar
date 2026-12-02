@@ -1,4 +1,3 @@
-import type { WorkspaceUiState } from '@open-mercato/cezar-contract';
 import { readWorkspaceUiState } from '../workspace/ui-state.ts';
 
 /**
@@ -14,7 +13,10 @@ import { readWorkspaceUiState } from '../workspace/ui-state.ts';
  * messages stay in the repository's own conventions: a Polish cockpit is not a request to
  * rewrite an English codebase.
  */
-const LANGUAGE_PROMPTS: Partial<Record<NonNullable<WorkspaceUiState['language']>, string>> = {
+// Keyed by a local literal on purpose, not `WorkspaceUiState['language']`: the ui-state schema is
+// a loose object, and wherever the contract resolves without the `language` key (a stale install)
+// that indexed type collapses to `unknown` and `tsc` refuses the build.
+const LANGUAGE_PROMPTS: Readonly<Record<string, string>> = {
   pl: `## Language (cezar)
 Always communicate with the user in Polish. Every reply, summary, progress update, review comment,
 handoff summary and every question you ask the user must be written in Polish, even when the task,
@@ -27,7 +29,7 @@ in the repository's existing conventions.`,
 /** The system-prompt part for a language, or `undefined` when none is needed (English, unset). */
 export function agentLanguagePromptFor(language: unknown): string | undefined {
   return typeof language === 'string' && Object.hasOwn(LANGUAGE_PROMPTS, language)
-    ? LANGUAGE_PROMPTS[language as keyof typeof LANGUAGE_PROMPTS]
+    ? LANGUAGE_PROMPTS[language]
     : undefined;
 }
 
