@@ -98,7 +98,7 @@ describe('CursorAgentRunner timeout (the medicore case)', () => {
 
     await runner.run({ userPrompt: 'verify', cwd: dir }, (e) => events.push(e as never));
 
-    expect(events.some((e) => e.type === 'error' && /timed out/.test(e.message ?? ''))).toBe(true);
+    expect(events.some((e) => e.type === 'error' && /produced no output/.test(e.message ?? ''))).toBe(true);
     const tool = Number(readFileSync(pidFile, 'utf8').trim());
     expect(await waitFor(() => !alive(tool))).toBe(true);
   }, 20_000);

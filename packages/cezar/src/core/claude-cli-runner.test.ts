@@ -16,6 +16,7 @@ import {
   EOF_KILL_GRACE_MS,
   EOF_TERM_GRACE_MS,
   KILL_GRACE_MS,
+  MAX_RUN_WALL_CLOCK_MS,
 } from './claude-cli-runner.ts';
 import type { UiEvent } from './ui-events.ts';
 
@@ -231,7 +232,7 @@ describe('SIGTERM→SIGKILL escalation for a CLI that survives SIGTERM', () => {
     });
   });
 
-  it('escalates on the wall-clock timeout path as well', () => {
+  it('escalates on the timeout path as well', () => {
     withFakeChild((fake) => {
       const session = new ClaudeCliRunner({ bin: 'claude', timeoutMs: 20 }).startSession({
         userPrompt: 'do it',
@@ -244,6 +245,67 @@ describe('SIGTERM→SIGKILL escalation for a CLI that survives SIGTERM', () => {
 
       vi.advanceTimersByTime(KILL_GRACE_MS);
       expect(fake.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    });
+  });
+
+  async function withFakeChildAsync(run: (fake: ReturnType<typeof signallableChild>) => Promise<void>): Promise<void> {
+    const fake = signallableChild();
+    spawnHook.override = () => fake.child;
+    vi.useFakeTimers();
+    try {
+      await run(fake);
+    } finally {
+      vi.useRealTimers();
+      spawnHook.override = null;
+    }
+  }
+
+  const streamLine = JSON.stringify({ type: 'system', subtype: 'status' }) + '\n';
+
+  it('re-arms the timeout on every stream line, so a working agent is not killed', async () => {
+    await withFakeChildAsync(async (fake) => {
+      const events: AgentEvent[] = [];
+      const session = new ClaudeCliRunner({ bin: 'claude', timeoutMs: 100 }).startSession(
+        { userPrompt: 'do it', cwd: process.cwd() },
+        (e) => events.push(e),
+      );
+      void session.result.catch(() => undefined);
+
+      // Keep talking for well past the window: 5 × 80ms = 400ms > 100ms.
+      for (let i = 0; i < 5; i++) {
+        await vi.advanceTimersByTimeAsync(80);
+        (fake.child.stdout as PassThrough).write(streamLine);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(fake.signals).toEqual([]);
+
+      // Then go quiet: the idle window fires.
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fake.signals).toEqual(['SIGTERM']);
+      fake.exit(143);
+      await session.result;
+      expect(events.some((e) => e.type === 'error' && /produced no output/.test(e.message))).toBe(true);
+    });
+  });
+
+  it('still stops a run that never goes quiet at the absolute ceiling', async () => {
+    await withFakeChildAsync(async (fake) => {
+      const window = 30 * 60_000;
+      const session = new ClaudeCliRunner({ bin: 'claude', timeoutMs: window }).startSession({
+        userPrompt: 'do it',
+        cwd: process.cwd(),
+      });
+      void session.result.catch(() => undefined);
+
+      const step = window / 2;
+      for (let t = step; t < MAX_RUN_WALL_CLOCK_MS; t += step) {
+        await vi.advanceTimersByTimeAsync(step);
+        (fake.child.stdout as PassThrough).write(streamLine);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(fake.signals).toEqual([]);
+      await vi.advanceTimersByTimeAsync(step);
+      expect(fake.signals).toEqual(['SIGTERM']);
     });
   });
 

@@ -26,6 +26,7 @@ import { isSignalTerminationExit, prependSystemPrompt } from './agent-runner.ts'
 import { buildChildEnv } from './agent-env.ts';
 import { disclaimedCommand } from './disclaim-spawn.ts';
 import { readNdjson } from './ndjson.ts';
+import { runTimeoutMessage, startRunTimeout } from './run-timeout.ts';
 import { signalProcessTree } from './process-tree.ts';
 import {
   createCursorUiState,
@@ -34,6 +35,7 @@ import {
   type CursorUiMapping,
 } from './cursor-ui-mapper.ts';
 
+/** Inactivity window (see `run-timeout.ts`). */
 export const DEFAULT_CURSOR_TIMEOUT_MS = 30 * 60_000;
 export const CURSOR_KILL_GRACE_MS = 10_000;
 
@@ -195,27 +197,25 @@ export class CursorAgentRunner implements AgentRunner {
       onEvent?.(event);
     };
 
+    // Inactivity window re-armed by every stream line, under an absolute ceiling.
     const limitMs = spec.timeoutMs ?? this.timeoutMs;
-    let deadline: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
-    if (limitMs > 0) {
-      deadline = setTimeout(() => {
-        timedOut = true;
-        terminatedByCezar = true;
-        // The whole tree, not just `agent`: a turn that hit the limit is usually waiting on a
-        // tool (a verify script, a docker-run test suite) that would otherwise outlive it.
-        const tree = signalProcessTree(child, 'SIGTERM');
-        killTimer = setTimeout(() => {
-          signalProcessTree(child, 'SIGKILL', tree);
-        }, CURSOR_KILL_GRACE_MS);
-        killTimer.unref?.();
-      }, limitMs);
-      deadline.unref?.();
-    }
+    const timeout = startRunTimeout(limitMs, () => {
+      timedOut = true;
+      terminatedByCezar = true;
+      // The whole tree, not just `agent`: a turn that hit the limit is usually waiting on a
+      // tool (a verify script, a docker-run test suite) that would otherwise outlive it.
+      const tree = signalProcessTree(child, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        signalProcessTree(child, 'SIGKILL', tree);
+      }, CURSOR_KILL_GRACE_MS);
+      killTimer.unref?.();
+    });
 
     const result = (async (): Promise<AgentRunResult> => {
       try {
         for await (const line of readNdjson(child.stdout)) {
+          timeout.touch();
           let parsed: unknown;
           try {
             parsed = JSON.parse(line);
@@ -230,7 +230,7 @@ export class CursorAgentRunner implements AgentRunner {
           /* premature close — fall through to exit handling */
         }
       } finally {
-        if (deadline) clearTimeout(deadline);
+        timeout.clear();
         if (killTimer) clearTimeout(killTimer);
         open = false;
       }
@@ -241,8 +241,7 @@ export class CursorAgentRunner implements AgentRunner {
       if (spawnFailed) throw spawnFailed;
 
       if (timedOut) {
-        const mins = Math.round((limitMs / 60_000) * 10) / 10;
-        onEvent?.({ type: 'error', message: `cursor agent timed out after ${mins}m and was killed` });
+        onEvent?.({ type: 'error', message: runTimeoutMessage('cursor agent', timeout.fired ?? 'idle', limitMs) });
         onEvent?.({ type: 'done' });
         return { text, toolCalls, tokensUsed, sessionId };
       }
