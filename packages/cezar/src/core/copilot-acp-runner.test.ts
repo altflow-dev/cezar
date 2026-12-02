@@ -269,7 +269,7 @@ describe('CopilotAcpRunner — session lifecycle', () => {
       onUiEvent: c.onUiEvent,
     });
     await session.result;
-    expect(c.events.some((e) => e.type === 'error' && /timed out/.test(e.message))).toBe(true);
+    expect(c.events.some((e) => e.type === 'error' && /produced no output/.test(e.message))).toBe(true);
     expect(session.open).toBe(false);
   });
 });

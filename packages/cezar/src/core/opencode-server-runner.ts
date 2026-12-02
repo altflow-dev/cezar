@@ -12,6 +12,7 @@ import { prependSystemPrompt, trackChildExit } from './agent-runner.ts';
 import { buildChildEnv } from './agent-env.ts';
 import { disclaimedCommand } from './disclaim-spawn.ts';
 import { AUTO_END_DELAY_MS, DEFAULT_RUN_TIMEOUT_MS } from './claude-cli-runner.ts';
+import { runTimeoutMessage, startRunTimeout, type RunTimeout } from './run-timeout.ts';
 import { parseModelIdentity } from './model-identity.ts';
 import { V1TextCoalescer } from './v1-text-coalescer.ts';
 import {
@@ -32,7 +33,7 @@ import { opencodeConfigContent } from './private-mcp.ts';
 export interface OpencodeRunnerOptions {
   /** Override the binary name/path; defaults to `opencode` on PATH. */
   bin?: string;
-  /** Wall-clock timeout for a run (ms); per-spec `timeoutMs` still wins. */
+  /** Inactivity timeout for a run (ms); per-spec `timeoutMs` still wins. */
   timeoutMs?: number;
 }
 
@@ -50,7 +51,7 @@ export const KILL_GRACE_MS = 4_000;
  * from: an opencode build that does not emit it still ends its turn. Every
  * `message.*` frame re-arms the window, so a session that is genuinely working
  * — the case this whole fix is about — never trips it. This is NOT the
- * configurable agent-step wall clock (#880); that deadline is untouched.
+ * configurable agent-step timeout (#880); that deadline is untouched.
  */
 export const TURN_IDLE_GRACE_MS = 5_000;
 
@@ -157,6 +158,8 @@ class OpencodeSession implements AgentSession {
   private autoEndTimer: NodeJS.Timeout | undefined;
   private spawnFailed: Error | null = null;
   private timedOut = false;
+  /** Re-armed by every bus event (`handleFrame`); see `run-timeout.ts`. */
+  private runTimeout: RunTimeout | null = null;
   /** One teardown per session — see `terminate()`. */
   private signalled = false;
 
@@ -208,15 +211,13 @@ class OpencodeSession implements AgentSession {
     // The server prints its URL on stdout once listening.
     const urlReady = this.waitForServerUrl();
 
+    // Inactivity window re-armed by every bus event, under an absolute ceiling.
     const limitMs = spec.timeoutMs ?? timeoutMs;
-    let deadline: NodeJS.Timeout | undefined;
-    if (limitMs > 0) {
-      deadline = setTimeout(() => {
-        this.timedOut = true;
-        this.interrupt();
-      }, limitMs);
-      deadline.unref?.();
-    }
+    const timeout = startRunTimeout(limitMs, () => {
+      this.timedOut = true;
+      this.interrupt();
+    });
+    this.runTimeout = timeout;
 
     this.ready = (async () => {
       this.baseUrl = await urlReady;
@@ -234,7 +235,7 @@ class OpencodeSession implements AgentSession {
           this.emit({ type: 'error', message: `opencode: ${message}` });
         }
       } finally {
-        if (deadline) clearTimeout(deadline);
+        timeout.clear();
         if (this.autoEndTimer) clearTimeout(this.autoEndTimer);
         this.sse.abort();
         this.serverOpen = false;
@@ -256,8 +257,7 @@ class OpencodeSession implements AgentSession {
         sessionId: this.sessionId ?? spec.sessionId,
       };
       if (this.timedOut) {
-        const mins = Math.round((limitMs / 60_000) * 10) / 10;
-        this.emit({ type: 'error', message: `opencode timed out after ${mins}m and was killed` });
+        this.emit({ type: 'error', message: runTimeoutMessage('opencode', timeout.fired ?? 'idle', limitMs) });
       }
       this.emit({ type: 'done' });
       return base;
@@ -547,6 +547,9 @@ class OpencodeSession implements AgentSession {
     } catch {
       return;
     }
+    // Server-level frames (connect, heartbeat) prove the server is up, not that
+    // the agent is working — only session/message traffic re-arms the timeout.
+    if (!(evt.type ?? '').startsWith('server.')) this.runTimeout?.touch();
     this.emitUi((state) => mapOpencodeEvent(evt, state));
     this.handleEvent(evt);
   }

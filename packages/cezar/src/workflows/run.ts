@@ -6157,8 +6157,9 @@ export class RunManager {
           resume: graphHooks?.resumeSessionId !== undefined,
           // Interactive sessions have no wall clock — the idle timer rules.
           //
-          // A non-final step keeps its wall clock (`DEFAULT_RUN_TIMEOUT_MS`)
-          // even though it may now park on a `CEZ:ASK` and sit open waiting for
+          // A non-final step keeps its runner timeout (`DEFAULT_RUN_TIMEOUT_MS`;
+          // for claude an inactivity window under a `MAX_RUN_WALL_CLOCK_MS`
+          // ceiling) even though it may now park on a `CEZ:ASK` and sit open waiting for
           // an answer (#917). Dropping it for every intermediate step is the
           // wrong trade: it would leave a runaway step with nothing to stop it,
           // to buy a park that is bounded by the 15-minute idle timer first in

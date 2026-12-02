@@ -165,6 +165,6 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     expect(result.text).toBe('unfinished answer');
     expect(events.filter(e => e.type === 'done')).toHaveLength(1);
     if (boundary === 'settled') expect(events.findIndex(e => e.type === 'text')).toBeLessThan(events.findIndex(e => e.type === 'turn-end'));
-    if (boundary === 'timeout') expect(events.some(e => e.type === 'error' && e.message.includes('timed out'))).toBe(true);
+    if (boundary === 'timeout') expect(events.some(e => e.type === 'error' && e.message.includes('produced no output'))).toBe(true);
   });
 });

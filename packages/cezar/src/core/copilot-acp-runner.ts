@@ -27,6 +27,7 @@ import {
   isCopilotAuthFailure,
 } from './copilot-ui-mapper.ts';
 import type { UiEvent } from './ui-events.ts';
+import { runTimeoutMessage, startRunTimeout, type RunTimeout } from './run-timeout.ts';
 
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 /** `initialize` / `session/new` / `session/load` are handshakes: bounded, unlike a prompt. */
@@ -43,7 +44,7 @@ const AUTO_END_DELAY_MS = 250;
 export interface CopilotAcpRunnerOptions {
   /** Override the binary; defaults to `copilot` on PATH (`CEZ_COPILOT_BIN`). */
   bin?: string;
-  /** Wall-clock timeout for a run (ms); per-spec `timeoutMs` still wins. */
+  /** Inactivity timeout for a run (ms); per-spec `timeoutMs` still wins. */
   timeoutMs?: number;
 }
 
@@ -149,6 +150,8 @@ class CopilotAcpSession implements AgentSession {
   private readonly queue: AcpContentBlock[][] = [];
   private terminatedByCezar = false;
   private timedOut = false;
+  /** Re-armed by every frame the CLI sends (`onFrame`); see `run-timeout.ts`. */
+  private runTimeout: RunTimeout | null = null;
   private failed: string | null = null;
   private replayDone: (() => void) | null = null;
 
@@ -185,14 +188,11 @@ class CopilotAcpSession implements AgentSession {
       onUnparseable: (line) => this.emit({ type: 'note', message: `copilot: skipped unparseable ACP line: ${truncate(line, 200)}` }),
     });
 
-    if (this.limitMs > 0) {
-      const deadline = setTimeout(() => {
-        this.timedOut = true;
-        this.interrupt();
-      }, this.limitMs);
-      deadline.unref?.();
-      this.timers.push(deadline);
-    }
+    // Inactivity window re-armed by every incoming ACP frame, under an absolute ceiling.
+    this.runTimeout = startRunTimeout(this.limitMs, () => {
+      this.timedOut = true;
+      this.interrupt();
+    });
     this.result = this.lifecycle();
   }
 
@@ -241,6 +241,7 @@ class CopilotAcpSession implements AgentSession {
     await reading;
     const exitCode = await exited;
     for (const timer of this.timers) clearTimeout(timer);
+    this.runTimeout?.clear();
     if (this.autoEndTimer) clearTimeout(this.autoEndTimer);
     this.isOpen = false;
 
@@ -264,8 +265,7 @@ class CopilotAcpSession implements AgentSession {
     });
 
     if (this.timedOut) {
-      const minutes = Math.round((this.limitMs / 60_000) * 10) / 10;
-      this.emit({ type: 'error', message: `Copilot CLI timed out after ${minutes}m and was killed` });
+      this.emit({ type: 'error', message: runTimeoutMessage('Copilot CLI', this.runTimeout?.fired ?? 'idle', this.limitMs) });
       this.emit({ type: 'done' });
       return summary();
     }
@@ -398,6 +398,7 @@ class CopilotAcpSession implements AgentSession {
   // ---- wire → events --------------------------------------------------------------------
 
   private onFrame(dir: 'in' | 'out', frame: AcpMessage): void {
+    if (dir === 'in') this.runTimeout?.touch();
     if (
       dir === 'in'
       && this.replayDone
